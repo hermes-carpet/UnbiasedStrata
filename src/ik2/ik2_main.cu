@@ -102,12 +102,21 @@ namespace {
 
 namespace k = ik2::k;
 
+// A fatal error's way out.  Not std::exit(): in --serve a thread sits in getline(std::cin) holding stdin's lock,
+// exit() flushes every stream and waits for that lock forever, and the server in front of the engine never sees it
+// go (the request hangs; USTRAT-26).  So: flush what was said, and leave without the exit handlers.
+[[noreturn]] void fatal_exit() {
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(1);
+}
+
 #define CU(x)                                                                                              \
     do {                                                                                                   \
         cudaError_t e_ = (x);                                                                              \
         if (e_ != cudaSuccess) {                                                                           \
             std::fprintf(stderr, "strata-ik2: %s: %s (%s:%d)\n", #x, cudaGetErrorString(e_), __FILE__, __LINE__); \
-            std::exit(1);                                                                                  \
+            fatal_exit();                                                                                    \
         }                                                                                                  \
     } while (0)
 #define CB(x)                                                                                              \
@@ -115,13 +124,13 @@ namespace k = ik2::k;
         cublasStatus_t e_ = (x);                                                                           \
         if (e_ != CUBLAS_STATUS_SUCCESS) {                                                                 \
             std::fprintf(stderr, "strata-ik2: %s: cuBLAS status %d (line %d)\n", #x, (int) e_, __LINE__);    \
-            std::exit(1);                                                                                  \
+            fatal_exit();                                                                                    \
         }                                                                                                  \
     } while (0)
 
 [[noreturn]] void die(const std::string& m) {
     std::fprintf(stderr, "strata-ik2: %s\n", m.c_str());
-    std::exit(1);
+    fatal_exit();
 }
 
 std::string fmt_gib(size_t b) {
@@ -4741,6 +4750,9 @@ int main(int argc, char** argv) {
         if (g_kv_q4 || g_kv_q2) {
             if (c.D != 128) die("IK2_KV=q4 / q2 needs heads of 128 values");
             if (g_kv_managed) die("IK2_KV=q4 / q2 with IK2_KV_MANAGED: not supported");
+            // The drafter runs on the resident path, which q4 / q2 K/V rule out: it would load, take its VRAM and never be
+            // offered a token (USTRAT-25).
+            if (!draft_path.empty()) die("--draft with IK2_KV=q4 / q2: speculative decoding needs FP16 or FP8 K/V");
             if (g_kv_q2 && (!g_flash || (getenv("IK2_RELB") && !atoi(getenv("IK2_RELB")))))
                 die("IK2_KV=q2 needs the flash kernel (IK2_FLASH and IK2_RELB left on)");
             g_fast_want = false;
@@ -5261,6 +5273,9 @@ int main(int argc, char** argv) {
                 Vi.rec_x[i] = dalloc<float>((size_t) ik2::draft::kBlock * cc[i]);
             }
         }
+        // use_seq() copies a conversation's visits over M.V at every request: the records have to be in the
+        // conversation's own copy too, or the first request finds them null and block_init dies.
+        if (!M.Vs.empty()) M.Vs[0] = M.V;
         std::printf("drafter: %s, %.2f GiB of VRAM, %.1f s\n", draft_path.c_str(),
                     ik2::draft::bytes(drafter) / 1073741824.0, now() - t0);
     }
@@ -5275,6 +5290,7 @@ int main(int argc, char** argv) {
                 v.rec_x[j] = dalloc<float>((size_t)suffix_window * cc[j]);
             }
         }
+        if (!M.Vs.empty()) M.Vs[0] = M.V;   // (as for the drafter's records: use_seq() reads the conversation's copy)
         std::printf("suffix verification: up to %d inputs per target forward\n", suffix_window);
     } else
         suffix_window = 0;
